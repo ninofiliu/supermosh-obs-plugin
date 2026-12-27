@@ -7,6 +7,7 @@
 
 #define CODEC_THREADS 4
 #define SETTING_REPETITIONS "repetitions"
+#define SETTING_BREAKING "breaking"
 
 struct datamosh_filter {
 	obs_source_t *context;
@@ -31,6 +32,10 @@ struct datamosh_filter {
 
 	/* Glide only: "packet" holds the packet being repeated */
 	bool gliding;
+
+	/* Transition only */
+	bool single_keyframe;
+	bool breaking;
 };
 
 /* H.264 baseline is 8-bit without alpha, so other formats are not supported */
@@ -97,6 +102,10 @@ static bool open_encoder(struct datamosh_filter *filter, int width, int height)
 	encoder->pix_fmt = AV_PIX_FMT_YUV420P;
 	encoder->time_base = (AVRational){1, 30};
 	encoder->thread_count = CODEC_THREADS;
+
+	if (filter->single_keyframe &&
+	    av_opt_set(encoder->priv_data, "x264-params", "keyint=infinite:scenecut=0", 0) < 0)
+		return false;
 
 	/* zerolatency makes every frame sent produce its packet immediately */
 	return av_opt_set(encoder->priv_data, "profile", "baseline", 0) >= 0 &&
@@ -248,8 +257,30 @@ static struct obs_source_frame *glide_filter_video(void *data, struct obs_source
 	return frame;
 }
 
+/* Transition effect: while breaking, packets are dropped and the last picture stays on screen. Encoding goes on, so the
+ * first packet after the break describes motion from a picture that the decoder never got, and applies it to the old one.
+ * The only keyframe is the very first packet. It is always played, because the decoder cannot start without it. */
+static struct obs_source_frame *transition_filter_video(void *data, struct obs_source_frame *frame)
+{
+	struct datamosh_filter *filter = data;
+
+	if (!prepare_pipeline(filter, frame) || !encode_frame(filter, frame) ||
+	    avcodec_receive_packet(filter->encoder, filter->packet) < 0)
+		return frame;
+
+	/* The decoder may also hide up to 15 pictures after a break: frame numbers wrap around every 16 frames, so the new
+	 * ones can look older than those already shown. Hold the last picture then, rather than letting live video through. */
+	const bool dropped = filter->breaking && !(filter->packet->flags & AV_PKT_FLAG_KEY);
+	if (dropped || decode_packet(filter, filter->packet, frame) == AV_PICTURE_TYPE_NONE) {
+		obs_source_release_frame(obs_filter_get_parent(filter->context), frame);
+		return NULL;
+	}
+
+	return frame;
+}
+
 /* Frames are not filtered while disabled, but ticks still happen: use them to start afresh when enabled again */
-static void glide_video_tick(void *data, float seconds)
+static void reset_when_disabled_tick(void *data, float seconds)
 {
 	UNUSED_PARAMETER(seconds);
 
@@ -271,6 +302,12 @@ static const char *glide_get_name(void *type_data)
 {
 	UNUSED_PARAMETER(type_data);
 	return obs_module_text("DatamoshGlide");
+}
+
+static const char *transition_get_name(void *type_data)
+{
+	UNUSED_PARAMETER(type_data);
+	return obs_module_text("DatamoshTransition");
 }
 
 static void *datamosh_create(obs_data_t *settings, obs_source_t *context)
@@ -317,6 +354,29 @@ static obs_properties_t *stretch_get_properties(void *data)
 	return props;
 }
 
+static void transition_update(void *data, obs_data_t *settings)
+{
+	struct datamosh_filter *filter = data;
+	filter->breaking = obs_data_get_bool(settings, SETTING_BREAKING);
+}
+
+static void *transition_create(obs_data_t *settings, obs_source_t *context)
+{
+	struct datamosh_filter *filter = datamosh_create(settings, context);
+	filter->single_keyframe = true;
+	transition_update(filter, settings);
+	return filter;
+}
+
+static obs_properties_t *transition_get_properties(void *data)
+{
+	UNUSED_PARAMETER(data);
+
+	obs_properties_t *props = obs_properties_create();
+	obs_properties_add_bool(props, SETTING_BREAKING, obs_module_text("Breaking"));
+	return props;
+}
+
 /* The id predates the other effects, and is kept so that saved scenes still load */
 struct obs_source_info stretch_filter_info = {
 	.id = "supermosh_datamosh_filter",
@@ -339,5 +399,18 @@ struct obs_source_info glide_filter_info = {
 	.create = datamosh_create,
 	.destroy = datamosh_destroy,
 	.filter_video = glide_filter_video,
-	.video_tick = glide_video_tick,
+	.video_tick = reset_when_disabled_tick,
+};
+
+struct obs_source_info transition_filter_info = {
+	.id = "supermosh_datamosh_transition_filter",
+	.type = OBS_SOURCE_TYPE_FILTER,
+	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
+	.get_name = transition_get_name,
+	.create = transition_create,
+	.destroy = datamosh_destroy,
+	.update = transition_update,
+	.get_properties = transition_get_properties,
+	.filter_video = transition_filter_video,
+	.video_tick = reset_when_disabled_tick,
 };
