@@ -1,5 +1,6 @@
 #include <obs-module.h>
 #include <plugin-support.h>
+#include <util/dstr.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
@@ -13,9 +14,24 @@
 #define SETTING_GLIDE "glide"
 #define SETTING_KEYFRAMES "keyframes"
 #define SETTING_KEYFRAME_INTERVAL "keyframe_interval"
+/* The shortcut switches between 1 and this */
+#define TOGGLED_REPETITIONS 4
+
+/* Keyboard shortcuts. The one without a setting toggles the filter itself. */
+static const struct {
+	const char *setting;
+	const char *text;
+} TOGGLES[] = {
+	{NULL, "Toggle.Filter"},
+	{SETTING_REPETITIONS, "Toggle.Repetitions"},
+	{SETTING_BREAKING, "Toggle.Breaking"},
+	{SETTING_GLIDE, "Toggle.Glide"},
+	{SETTING_KEYFRAMES, "Toggle.Keyframes"},
+};
 
 struct datamosh_filter {
 	obs_source_t *context;
+	obs_hotkey_id hotkeys[OBS_COUNTOF(TOGGLES)];
 
 	int repetitions;
 	bool breaking;
@@ -340,6 +356,70 @@ static void datamosh_update(void *data, obs_data_t *settings)
 	filter->keyframe_interval = (int)obs_data_get_int(settings, SETTING_KEYFRAME_INTERVAL);
 }
 
+static void toggle_setting(obs_source_t *context, const char *setting)
+{
+	obs_data_t *settings = obs_source_get_settings(context);
+	if (strcmp(setting, SETTING_REPETITIONS) == 0)
+		obs_data_set_int(settings, setting, obs_data_get_int(settings, setting) == 1 ? TOGGLED_REPETITIONS : 1);
+	else
+		obs_data_set_bool(settings, setting, !obs_data_get_bool(settings, setting));
+	obs_data_release(settings);
+
+	obs_source_update(context, NULL);
+	/* Refreshes the checkboxes if the filter window is open */
+	obs_source_update_properties(context);
+}
+
+static void hotkey_pressed(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(hotkey);
+
+	struct datamosh_filter *filter = data;
+
+	if (!pressed)
+		return;
+
+	for (size_t i = 0; i < OBS_COUNTOF(TOGGLES); i++) {
+		if (filter->hotkeys[i] != id)
+			continue;
+
+		if (TOGGLES[i].setting)
+			toggle_setting(filter->context, TOGGLES[i].setting);
+		else
+			obs_source_set_enabled(filter->context, !obs_source_enabled(filter->context));
+	}
+}
+
+/* OBS ignores hotkeys registered on filters, so they are registered on the source that the filter is added to. The uuid
+ * tells apart several filters on the same source, and stays the same when OBS restarts. */
+static void datamosh_filter_add(void *data, obs_source_t *source)
+{
+	struct datamosh_filter *filter = data;
+	struct dstr name = {0};
+	struct dstr description = {0};
+
+	for (size_t i = 0; i < OBS_COUNTOF(TOGGLES); i++) {
+		dstr_printf(&name, "Supermosh.%s.%s", TOGGLES[i].text, obs_source_get_uuid(filter->context));
+		dstr_printf(&description, "%s: %s", obs_source_get_name(filter->context),
+			    obs_module_text(TOGGLES[i].text));
+		filter->hotkeys[i] =
+			obs_hotkey_register_source(source, name.array, description.array, hotkey_pressed, filter);
+	}
+
+	dstr_free(&name);
+	dstr_free(&description);
+}
+
+static void datamosh_filter_remove(void *data, obs_source_t *source)
+{
+	UNUSED_PARAMETER(source);
+
+	struct datamosh_filter *filter = data;
+
+	for (size_t i = 0; i < OBS_COUNTOF(TOGGLES); i++)
+		obs_hotkey_unregister(filter->hotkeys[i]);
+}
+
 static void *datamosh_create(obs_data_t *settings, obs_source_t *context)
 {
 	struct datamosh_filter *filter = bzalloc(sizeof(*filter));
@@ -400,5 +480,7 @@ struct obs_source_info datamosh_filter_info = {
 	.get_defaults = datamosh_get_defaults,
 	.get_properties = datamosh_get_properties,
 	.filter_video = datamosh_filter_video,
+	.filter_add = datamosh_filter_add,
+	.filter_remove = datamosh_filter_remove,
 	.video_tick = datamosh_video_tick,
 };
