@@ -6,11 +6,18 @@
 #include <libswscale/swscale.h>
 
 #define CODEC_THREADS 4
+/* x264 uses the minimum allowed by H.264, unless it has many reference frames */
+#define FRAME_NUMBER_BITS 4
 #define SETTING_REPETITIONS "repetitions"
 #define SETTING_BREAKING "breaking"
+#define SETTING_GLIDE "glide"
 
 struct datamosh_filter {
 	obs_source_t *context;
+
+	int repetitions;
+	bool breaking;
+	bool glide;
 
 	/* Format of the incoming frames that the pipeline below is set up for */
 	uint32_t width;
@@ -22,20 +29,12 @@ struct datamosh_filter {
 	AVFrame *yuv;
 	AVCodecContext *encoder;
 	AVPacket *packet;
+	AVPacket *glide_packet;
 	AVCodecContext *decoder;
 	AVFrame *decoded;
 	struct SwsContext *decoded_to_source;
 	int64_t next_pts;
-
-	/* Stretch only: how many times each packet is played */
-	int repetitions;
-
-	/* Glide only: "packet" holds the packet being repeated */
-	bool gliding;
-
-	/* Transition only */
-	bool single_keyframe;
-	bool breaking;
+	int frame_number;
 };
 
 /* H.264 baseline is 8-bit without alpha, so other formats are not supported */
@@ -80,11 +79,11 @@ static void close_pipeline(struct datamosh_filter *filter)
 	av_frame_free(&filter->yuv);
 	av_frame_free(&filter->decoded);
 	av_packet_free(&filter->packet);
+	av_packet_free(&filter->glide_packet);
 	avcodec_free_context(&filter->encoder);
 	avcodec_free_context(&filter->decoder);
 	filter->next_pts = 0;
 	filter->ready = false;
-	filter->gliding = false;
 }
 
 static bool open_encoder(struct datamosh_filter *filter, int width, int height)
@@ -103,12 +102,10 @@ static bool open_encoder(struct datamosh_filter *filter, int width, int height)
 	encoder->time_base = (AVRational){1, 30};
 	encoder->thread_count = CODEC_THREADS;
 
-	if (filter->single_keyframe &&
-	    av_opt_set(encoder->priv_data, "x264-params", "keyint=infinite:scenecut=0", 0) < 0)
-		return false;
-
-	/* zerolatency makes every frame sent produce its packet immediately */
-	return av_opt_set(encoder->priv_data, "profile", "baseline", 0) >= 0 &&
+	/* Keyframes would wipe out the glitches, so there is only one, at the very start.
+	 * zerolatency makes every frame sent produce its packet immediately. */
+	return av_opt_set(encoder->priv_data, "x264-params", "keyint=infinite:scenecut=0", 0) >= 0 &&
+	       av_opt_set(encoder->priv_data, "profile", "baseline", 0) >= 0 &&
 	       av_opt_set(encoder->priv_data, "preset", "veryfast", 0) >= 0 &&
 	       av_opt_set(encoder->priv_data, "tune", "zerolatency", 0) >= 0 &&
 	       av_opt_set(encoder->priv_data, "crf", "23", 0) >= 0 && avcodec_open2(encoder, codec, NULL) >= 0;
@@ -156,9 +153,11 @@ static bool open_pipeline(struct datamosh_filter *filter, const struct obs_sourc
 	filter->decoded_to_source = sws_getContext(width, height, AV_PIX_FMT_YUV420P, source_width, source_height,
 						   format, SWS_BILINEAR, NULL, NULL, NULL);
 	filter->packet = av_packet_alloc();
+	filter->glide_packet = av_packet_alloc();
 	filter->decoded = av_frame_alloc();
 	filter->yuv = av_frame_alloc();
-	if (!filter->source_to_yuv || !filter->decoded_to_source || !filter->packet || !filter->decoded || !filter->yuv)
+	if (!filter->source_to_yuv || !filter->decoded_to_source || !filter->packet || !filter->glide_packet ||
+	    !filter->decoded || !filter->yuv)
 		return false;
 
 	filter->yuv->format = AV_PIX_FMT_YUV420P;
@@ -200,67 +199,77 @@ static bool encode_frame(struct datamosh_filter *filter, const struct obs_source
 	return avcodec_send_frame(filter->encoder, filter->yuv) >= 0;
 }
 
-/* Returns the type of the decoded picture. The picture is written back into the OBS frame that came in, because libobs
- * owns and recycles it. */
-static enum AVPictureType decode_packet(struct datamosh_filter *filter, const AVPacket *packet,
-					struct obs_source_frame *output)
+static size_t skip_exp_golomb(const uint8_t *data, size_t bit)
 {
-	enum AVPictureType type = AV_PICTURE_TYPE_NONE;
+	size_t zeros = 0;
+	while (!(data[bit / 8] & (0x80 >> (bit % 8)))) {
+		zeros++;
+		bit++;
+	}
+	return bit + 1 + zeros;
+}
+
+/* Overwrites frame_num in the header of every P slice. It comes after first_mb_in_slice, slice_type and
+ * pic_parameter_set_id, which are all Exp-Golomb coded. */
+static void set_frame_number(AVPacket *packet, int frame_number)
+{
+	for (int i = 0; i + 4 < packet->size; i++) {
+		uint8_t *nal = packet->data + i;
+		const bool is_p_slice = nal[0] == 0 && nal[1] == 0 && nal[2] == 1 && (nal[3] & 0x1f) == 1;
+		if (!is_p_slice)
+			continue;
+
+		size_t bit = 4 * 8;
+		for (int field = 0; field < 3; field++)
+			bit = skip_exp_golomb(nal, bit);
+
+		for (int shift = FRAME_NUMBER_BITS - 1; shift >= 0; shift--, bit++) {
+			const uint8_t mask = (uint8_t)(0x80 >> (bit % 8));
+			if ((frame_number >> shift) & 1)
+				nal[bit / 8] |= mask;
+			else
+				nal[bit / 8] &= (uint8_t)~mask;
+		}
+	}
+}
+
+/* Returns whether there was a picture to show. It is written back into the OBS frame that came in, because libobs owns
+ * and recycles it. */
+static bool decode_packet(struct datamosh_filter *filter, AVPacket *packet, struct obs_source_frame *output)
+{
+	bool has_picture = false;
+
+	/* Dropped and repeated packets would make frame numbers jump, and the decoder hides pictures that look older than
+	 * the last one. Number the packets in the order in which they are played instead. */
+	if (packet->flags & AV_PKT_FLAG_KEY) {
+		filter->frame_number = 0;
+	} else {
+		if (av_packet_make_writable(packet) < 0)
+			return false;
+		filter->frame_number = (filter->frame_number + 1) % (1 << FRAME_NUMBER_BITS);
+		set_frame_number(packet, filter->frame_number);
+	}
 
 	if (avcodec_send_packet(filter->decoder, packet) < 0)
-		return type;
+		return false;
 
 	while (avcodec_receive_frame(filter->decoder, filter->decoded) >= 0) {
-		type = filter->decoded->pict_type;
+		has_picture = true;
 		sws_scale(filter->decoded_to_source, (const uint8_t *const *)filter->decoded->data,
 			  filter->decoded->linesize, 0, filter->decoded->height, output->data,
 			  (const int *)output->linesize);
 	}
 
-	return type;
+	return has_picture;
 }
 
-static struct obs_source_frame *stretch_filter_video(void *data, struct obs_source_frame *frame)
-{
-	struct datamosh_filter *filter = data;
-
-	if (!prepare_pipeline(filter, frame) || !encode_frame(filter, frame))
-		return frame;
-
-	/* Stretch effect: packets A B C are played as A A B B C C, which applies all motion several times.
-	 * The copies share the duration of one source frame, so only the last one is shown and no delay builds up. */
-	while (avcodec_receive_packet(filter->encoder, filter->packet) >= 0) {
-		for (int i = 0; i < filter->repetitions; i++)
-			decode_packet(filter, filter->packet, frame);
-		av_packet_unref(filter->packet);
-	}
-
-	return frame;
-}
-
-/* Glide effect: packets A B C D are played as A B B B, which repeats the motion of B forever. A is the first frame after
- * the filter is enabled, and B the first one after it that encodes motion rather than a full picture. */
-static struct obs_source_frame *glide_filter_video(void *data, struct obs_source_frame *frame)
-{
-	struct datamosh_filter *filter = data;
-
-	if (!prepare_pipeline(filter, frame))
-		return frame;
-
-	if (!filter->gliding &&
-	    (!encode_frame(filter, frame) || avcodec_receive_packet(filter->encoder, filter->packet) < 0))
-		return frame;
-
-	if (decode_packet(filter, filter->packet, frame) == AV_PICTURE_TYPE_P)
-		filter->gliding = true;
-
-	return frame;
-}
-
-/* Transition effect: while breaking, packets are dropped and the last picture stays on screen. Encoding goes on, so the
- * first packet after the break describes motion from a picture that the decoder never got, and applies it to the old one.
- * The only keyframe is the very first packet. It is always played, because the decoder cannot start without it. */
-static struct obs_source_frame *transition_filter_video(void *data, struct obs_source_frame *frame)
+/* Every frame is encoded, whatever the settings, and the glitches come from choosing which packets the decoder gets:
+ * - repetitions: A B C is played as A A B B C C, which exaggerates motion. The copies share the duration of one frame,
+ *   so only the last one is shown and no delay builds up.
+ * - glide: A B C D is played as A B B B, which repeats the motion of B, the packet at the time glide was turned on.
+ * - breaking: nothing is played, and the last picture stays. The first packet played afterwards describes motion from a
+ *   picture that the decoder never got, and applies it to the old one. This takes precedence over the others. */
+static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_source_frame *frame)
 {
 	struct datamosh_filter *filter = data;
 
@@ -268,19 +277,32 @@ static struct obs_source_frame *transition_filter_video(void *data, struct obs_s
 	    avcodec_receive_packet(filter->encoder, filter->packet) < 0)
 		return frame;
 
-	/* The decoder may also hide up to 15 pictures after a break: frame numbers wrap around every 16 frames, so the new
-	 * ones can look older than those already shown. Hold the last picture then, rather than letting live video through. */
-	const bool dropped = filter->breaking && !(filter->packet->flags & AV_PKT_FLAG_KEY);
-	if (dropped || decode_packet(filter, filter->packet, frame) == AV_PICTURE_TYPE_NONE) {
-		obs_source_release_frame(obs_filter_get_parent(filter->context), frame);
-		return NULL;
+	/* The decoder cannot start without the keyframe, and it has no motion to glide with */
+	const bool is_keyframe = (filter->packet->flags & AV_PKT_FLAG_KEY) != 0;
+
+	if (!filter->glide)
+		av_packet_unref(filter->glide_packet);
+	else if (!filter->glide_packet->data && !is_keyframe)
+		av_packet_ref(filter->glide_packet, filter->packet);
+
+	AVPacket *packet = filter->glide_packet->data ? filter->glide_packet : filter->packet;
+	bool has_picture = false;
+
+	if (!filter->breaking || is_keyframe) {
+		for (int i = 0; i < filter->repetitions; i++)
+			has_picture = decode_packet(filter, packet, frame);
 	}
 
-	return frame;
+	if (has_picture)
+		return frame;
+
+	/* Returning no frame keeps the last picture on screen */
+	obs_source_release_frame(obs_filter_get_parent(filter->context), frame);
+	return NULL;
 }
 
 /* Frames are not filtered while disabled, but ticks still happen: use them to start afresh when enabled again */
-static void reset_when_disabled_tick(void *data, float seconds)
+static void datamosh_video_tick(void *data, float seconds)
 {
 	UNUSED_PARAMETER(seconds);
 
@@ -292,30 +314,27 @@ static void reset_when_disabled_tick(void *data, float seconds)
 	}
 }
 
-static const char *stretch_get_name(void *type_data)
+static const char *datamosh_get_name(void *type_data)
 {
 	UNUSED_PARAMETER(type_data);
-	return obs_module_text("DatamoshStretch");
+	return obs_module_text("Datamosh");
 }
 
-static const char *glide_get_name(void *type_data)
+static void datamosh_update(void *data, obs_data_t *settings)
 {
-	UNUSED_PARAMETER(type_data);
-	return obs_module_text("DatamoshGlide");
-}
+	struct datamosh_filter *filter = data;
 
-static const char *transition_get_name(void *type_data)
-{
-	UNUSED_PARAMETER(type_data);
-	return obs_module_text("DatamoshTransition");
+	filter->repetitions = (int)obs_data_get_int(settings, SETTING_REPETITIONS);
+	filter->breaking = obs_data_get_bool(settings, SETTING_BREAKING);
+	filter->glide = obs_data_get_bool(settings, SETTING_GLIDE);
 }
 
 static void *datamosh_create(obs_data_t *settings, obs_source_t *context)
 {
-	UNUSED_PARAMETER(settings);
-
 	struct datamosh_filter *filter = bzalloc(sizeof(*filter));
+
 	filter->context = context;
+	datamosh_update(filter, settings);
 	return filter;
 }
 
@@ -327,90 +346,32 @@ static void datamosh_destroy(void *data)
 	bfree(filter);
 }
 
-static void stretch_update(void *data, obs_data_t *settings)
+static void datamosh_get_defaults(obs_data_t *settings)
 {
-	struct datamosh_filter *filter = data;
-	filter->repetitions = (int)obs_data_get_int(settings, SETTING_REPETITIONS);
+	obs_data_set_default_int(settings, SETTING_REPETITIONS, 1);
 }
 
-static void *stretch_create(obs_data_t *settings, obs_source_t *context)
-{
-	struct datamosh_filter *filter = datamosh_create(settings, context);
-	stretch_update(filter, settings);
-	return filter;
-}
-
-static void stretch_get_defaults(obs_data_t *settings)
-{
-	obs_data_set_default_int(settings, SETTING_REPETITIONS, 2);
-}
-
-static obs_properties_t *stretch_get_properties(void *data)
+static obs_properties_t *datamosh_get_properties(void *data)
 {
 	UNUSED_PARAMETER(data);
 
 	obs_properties_t *props = obs_properties_create();
 	obs_properties_add_int_slider(props, SETTING_REPETITIONS, obs_module_text("Repetitions"), 1, 8, 1);
-	return props;
-}
-
-static void transition_update(void *data, obs_data_t *settings)
-{
-	struct datamosh_filter *filter = data;
-	filter->breaking = obs_data_get_bool(settings, SETTING_BREAKING);
-}
-
-static void *transition_create(obs_data_t *settings, obs_source_t *context)
-{
-	struct datamosh_filter *filter = datamosh_create(settings, context);
-	filter->single_keyframe = true;
-	transition_update(filter, settings);
-	return filter;
-}
-
-static obs_properties_t *transition_get_properties(void *data)
-{
-	UNUSED_PARAMETER(data);
-
-	obs_properties_t *props = obs_properties_create();
 	obs_properties_add_bool(props, SETTING_BREAKING, obs_module_text("Breaking"));
+	obs_properties_add_bool(props, SETTING_GLIDE, obs_module_text("Glide"));
 	return props;
 }
 
-/* The id predates the other effects, and is kept so that saved scenes still load */
-struct obs_source_info stretch_filter_info = {
+struct obs_source_info datamosh_filter_info = {
 	.id = "supermosh_datamosh_filter",
 	.type = OBS_SOURCE_TYPE_FILTER,
 	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
-	.get_name = stretch_get_name,
-	.create = stretch_create,
-	.destroy = datamosh_destroy,
-	.update = stretch_update,
-	.get_defaults = stretch_get_defaults,
-	.get_properties = stretch_get_properties,
-	.filter_video = stretch_filter_video,
-};
-
-struct obs_source_info glide_filter_info = {
-	.id = "supermosh_datamosh_glide_filter",
-	.type = OBS_SOURCE_TYPE_FILTER,
-	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
-	.get_name = glide_get_name,
+	.get_name = datamosh_get_name,
 	.create = datamosh_create,
 	.destroy = datamosh_destroy,
-	.filter_video = glide_filter_video,
-	.video_tick = reset_when_disabled_tick,
-};
-
-struct obs_source_info transition_filter_info = {
-	.id = "supermosh_datamosh_transition_filter",
-	.type = OBS_SOURCE_TYPE_FILTER,
-	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
-	.get_name = transition_get_name,
-	.create = transition_create,
-	.destroy = datamosh_destroy,
-	.update = transition_update,
-	.get_properties = transition_get_properties,
-	.filter_video = transition_filter_video,
-	.video_tick = reset_when_disabled_tick,
+	.update = datamosh_update,
+	.get_defaults = datamosh_get_defaults,
+	.get_properties = datamosh_get_properties,
+	.filter_video = datamosh_filter_video,
+	.video_tick = datamosh_video_tick,
 };
