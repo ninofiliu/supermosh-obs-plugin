@@ -8,9 +8,11 @@
 #define CODEC_THREADS 4
 /* x264 uses the minimum allowed by H.264, unless it has many reference frames */
 #define FRAME_NUMBER_BITS 4
+#define KEYFRAME_INTERVAL 250
 #define SETTING_REPETITIONS "repetitions"
 #define SETTING_BREAKING "breaking"
 #define SETTING_GLIDE "glide"
+#define SETTING_KEYFRAMES "keyframes"
 
 struct datamosh_filter {
 	obs_source_t *context;
@@ -18,6 +20,7 @@ struct datamosh_filter {
 	int repetitions;
 	bool breaking;
 	bool glide;
+	bool keyframes;
 
 	/* Format of the incoming frames that the pipeline below is set up for */
 	uint32_t width;
@@ -102,7 +105,7 @@ static bool open_encoder(struct datamosh_filter *filter, int width, int height)
 	encoder->time_base = (AVRational){1, 30};
 	encoder->thread_count = CODEC_THREADS;
 
-	/* Keyframes would wipe out the glitches, so there is only one, at the very start.
+	/* Keyframes wipe out the glitches, so x264 must not insert any by itself: encode_frame asks for them.
 	 * zerolatency makes every frame sent produce its packet immediately. */
 	return av_opt_set(encoder->priv_data, "x264-params", "keyint=infinite:scenecut=0", 0) >= 0 &&
 	       av_opt_set(encoder->priv_data, "profile", "baseline", 0) >= 0 &&
@@ -195,6 +198,9 @@ static bool encode_frame(struct datamosh_filter *filter, const struct obs_source
 
 	sws_scale(filter->source_to_yuv, (const uint8_t *const *)frame->data, (const int *)frame->linesize, 0,
 		  (int)frame->height, filter->yuv->data, filter->yuv->linesize);
+
+	const bool wants_keyframe = filter->keyframes && filter->next_pts % KEYFRAME_INTERVAL == 0;
+	filter->yuv->pict_type = wants_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 	filter->yuv->pts = filter->next_pts++;
 	return avcodec_send_frame(filter->encoder, filter->yuv) >= 0;
 }
@@ -268,7 +274,8 @@ static bool decode_packet(struct datamosh_filter *filter, AVPacket *packet, stru
  *   so only the last one is shown and no delay builds up.
  * - glide: A B C D is played as A B B B, which repeats the motion of B, the packet at the time glide was turned on.
  * - breaking: nothing is played, and the last picture stays. The first packet played afterwards describes motion from a
- *   picture that the decoder never got, and applies it to the old one. This takes precedence over the others. */
+ *   picture that the decoder never got, and applies it to the old one. This takes precedence over the others.
+ * - keyframes: a full picture is played regularly, even while gliding, which cleans up all glitches. */
 static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_source_frame *frame)
 {
 	struct datamosh_filter *filter = data;
@@ -277,7 +284,8 @@ static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_sou
 	    avcodec_receive_packet(filter->encoder, filter->packet) < 0)
 		return frame;
 
-	/* The decoder cannot start without the keyframe, and it has no motion to glide with */
+	/* The decoder cannot start without the first packet, which is always a keyframe */
+	const bool is_first = filter->next_pts == 1;
 	const bool is_keyframe = (filter->packet->flags & AV_PKT_FLAG_KEY) != 0;
 
 	if (!filter->glide)
@@ -285,10 +293,10 @@ static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_sou
 	else if (!filter->glide_packet->data && !is_keyframe)
 		av_packet_ref(filter->glide_packet, filter->packet);
 
-	AVPacket *packet = filter->glide_packet->data ? filter->glide_packet : filter->packet;
+	AVPacket *packet = filter->glide_packet->data && !is_keyframe ? filter->glide_packet : filter->packet;
 	bool has_picture = false;
 
-	if (!filter->breaking || is_keyframe) {
+	if (!filter->breaking || is_first) {
 		for (int i = 0; i < filter->repetitions; i++)
 			has_picture = decode_packet(filter, packet, frame);
 	}
@@ -327,6 +335,7 @@ static void datamosh_update(void *data, obs_data_t *settings)
 	filter->repetitions = (int)obs_data_get_int(settings, SETTING_REPETITIONS);
 	filter->breaking = obs_data_get_bool(settings, SETTING_BREAKING);
 	filter->glide = obs_data_get_bool(settings, SETTING_GLIDE);
+	filter->keyframes = obs_data_get_bool(settings, SETTING_KEYFRAMES);
 }
 
 static void *datamosh_create(obs_data_t *settings, obs_source_t *context)
@@ -356,9 +365,20 @@ static obs_properties_t *datamosh_get_properties(void *data)
 	UNUSED_PARAMETER(data);
 
 	obs_properties_t *props = obs_properties_create();
-	obs_properties_add_int_slider(props, SETTING_REPETITIONS, obs_module_text("Repetitions"), 1, 8, 1);
-	obs_properties_add_bool(props, SETTING_BREAKING, obs_module_text("Breaking"));
-	obs_properties_add_bool(props, SETTING_GLIDE, obs_module_text("Glide"));
+	obs_property_t *prop;
+
+	prop = obs_properties_add_int_slider(props, SETTING_REPETITIONS, obs_module_text("Repetitions"), 1, 8, 1);
+	obs_property_set_long_description(prop, obs_module_text("Repetitions.Description"));
+
+	prop = obs_properties_add_bool(props, SETTING_BREAKING, obs_module_text("Breaking"));
+	obs_property_set_long_description(prop, obs_module_text("Breaking.Description"));
+
+	prop = obs_properties_add_bool(props, SETTING_GLIDE, obs_module_text("Glide"));
+	obs_property_set_long_description(prop, obs_module_text("Glide.Description"));
+
+	prop = obs_properties_add_bool(props, SETTING_KEYFRAMES, obs_module_text("Keyframes"));
+	obs_property_set_long_description(prop, obs_module_text("Keyframes.Description"));
+
 	return props;
 }
 
