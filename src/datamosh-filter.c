@@ -6,7 +6,7 @@
 #include <libswscale/swscale.h>
 
 #define CODEC_THREADS 4
-#define STRETCH_FACTOR 2
+#define SETTING_REPETITIONS "repetitions"
 
 struct datamosh_filter {
 	obs_source_t *context;
@@ -25,6 +25,9 @@ struct datamosh_filter {
 	AVFrame *decoded;
 	struct SwsContext *decoded_to_source;
 	int64_t next_pts;
+
+	/* Stretch only: how many times each packet is played */
+	int repetitions;
 
 	/* Glide only: "packet" holds the packet being repeated */
 	bool gliding;
@@ -218,7 +221,7 @@ static struct obs_source_frame *stretch_filter_video(void *data, struct obs_sour
 	/* Stretch effect: packets A B C are played as A A B B C C, which applies all motion several times.
 	 * The copies share the duration of one source frame, so only the last one is shown and no delay builds up. */
 	while (avcodec_receive_packet(filter->encoder, filter->packet) >= 0) {
-		for (int i = 0; i < STRETCH_FACTOR; i++)
+		for (int i = 0; i < filter->repetitions; i++)
 			decode_packet(filter, filter->packet, frame);
 		av_packet_unref(filter->packet);
 	}
@@ -287,14 +290,44 @@ static void datamosh_destroy(void *data)
 	bfree(filter);
 }
 
+static void stretch_update(void *data, obs_data_t *settings)
+{
+	struct datamosh_filter *filter = data;
+	filter->repetitions = (int)obs_data_get_int(settings, SETTING_REPETITIONS);
+}
+
+static void *stretch_create(obs_data_t *settings, obs_source_t *context)
+{
+	struct datamosh_filter *filter = datamosh_create(settings, context);
+	stretch_update(filter, settings);
+	return filter;
+}
+
+static void stretch_get_defaults(obs_data_t *settings)
+{
+	obs_data_set_default_int(settings, SETTING_REPETITIONS, 2);
+}
+
+static obs_properties_t *stretch_get_properties(void *data)
+{
+	UNUSED_PARAMETER(data);
+
+	obs_properties_t *props = obs_properties_create();
+	obs_properties_add_int_slider(props, SETTING_REPETITIONS, obs_module_text("Repetitions"), 1, 8, 1);
+	return props;
+}
+
 /* The id predates the other effects, and is kept so that saved scenes still load */
 struct obs_source_info stretch_filter_info = {
 	.id = "supermosh_datamosh_filter",
 	.type = OBS_SOURCE_TYPE_FILTER,
 	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
 	.get_name = stretch_get_name,
-	.create = datamosh_create,
+	.create = stretch_create,
 	.destroy = datamosh_destroy,
+	.update = stretch_update,
+	.get_defaults = stretch_get_defaults,
+	.get_properties = stretch_get_properties,
 	.filter_video = stretch_filter_video,
 };
 
