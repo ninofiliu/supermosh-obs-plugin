@@ -6,6 +6,7 @@
 #include <libswscale/swscale.h>
 
 #define CODEC_THREADS 4
+#define STRETCH_FACTOR 2
 
 struct datamosh_filter {
 	/* Format of the incoming frames that the pipeline below is set up for */
@@ -200,9 +201,11 @@ static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_sou
 	if (!prepare_pipeline(filter, frame) || !encode_frame(filter, frame))
 		return frame;
 
-	/* Datamoshing will happen here, by choosing which packets reach the decoder */
+	/* Stretch effect: packets A B C are played as A A B B C C, which applies all motion several times.
+	 * The copies share the duration of one source frame, so only the last one is shown and no delay builds up. */
 	while (avcodec_receive_packet(filter->encoder, filter->packet) >= 0) {
-		decode_packet(filter, filter->packet, frame);
+		for (int i = 0; i < STRETCH_FACTOR; i++)
+			decode_packet(filter, filter->packet, frame);
 		av_packet_unref(filter->packet);
 	}
 
