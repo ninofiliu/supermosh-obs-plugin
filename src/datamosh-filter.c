@@ -8,11 +8,11 @@
 #define CODEC_THREADS 4
 /* x264 uses the minimum allowed by H.264, unless it has many reference frames */
 #define FRAME_NUMBER_BITS 4
-#define KEYFRAME_INTERVAL 250
 #define SETTING_REPETITIONS "repetitions"
 #define SETTING_BREAKING "breaking"
 #define SETTING_GLIDE "glide"
 #define SETTING_KEYFRAMES "keyframes"
+#define SETTING_KEYFRAME_INTERVAL "keyframe_interval"
 
 struct datamosh_filter {
 	obs_source_t *context;
@@ -21,6 +21,7 @@ struct datamosh_filter {
 	bool breaking;
 	bool glide;
 	bool keyframes;
+	int keyframe_interval;
 
 	/* Format of the incoming frames that the pipeline below is set up for */
 	uint32_t width;
@@ -199,7 +200,7 @@ static bool encode_frame(struct datamosh_filter *filter, const struct obs_source
 	sws_scale(filter->source_to_yuv, (const uint8_t *const *)frame->data, (const int *)frame->linesize, 0,
 		  (int)frame->height, filter->yuv->data, filter->yuv->linesize);
 
-	const bool wants_keyframe = filter->keyframes && filter->next_pts % KEYFRAME_INTERVAL == 0;
+	const bool wants_keyframe = filter->keyframes && filter->next_pts % filter->keyframe_interval == 0;
 	filter->yuv->pict_type = wants_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 	filter->yuv->pts = filter->next_pts++;
 	return avcodec_send_frame(filter->encoder, filter->yuv) >= 0;
@@ -336,6 +337,7 @@ static void datamosh_update(void *data, obs_data_t *settings)
 	filter->breaking = obs_data_get_bool(settings, SETTING_BREAKING);
 	filter->glide = obs_data_get_bool(settings, SETTING_GLIDE);
 	filter->keyframes = obs_data_get_bool(settings, SETTING_KEYFRAMES);
+	filter->keyframe_interval = (int)obs_data_get_int(settings, SETTING_KEYFRAME_INTERVAL);
 }
 
 static void *datamosh_create(obs_data_t *settings, obs_source_t *context)
@@ -358,6 +360,7 @@ static void datamosh_destroy(void *data)
 static void datamosh_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, SETTING_REPETITIONS, 1);
+	obs_data_set_default_int(settings, SETTING_KEYFRAME_INTERVAL, 250);
 }
 
 static obs_properties_t *datamosh_get_properties(void *data)
@@ -378,6 +381,10 @@ static obs_properties_t *datamosh_get_properties(void *data)
 
 	prop = obs_properties_add_bool(props, SETTING_KEYFRAMES, obs_module_text("Keyframes"));
 	obs_property_set_long_description(prop, obs_module_text("Keyframes.Description"));
+
+	prop = obs_properties_add_int_slider(props, SETTING_KEYFRAME_INTERVAL, obs_module_text("KeyframeInterval"), 10,
+					     250, 1);
+	obs_property_set_long_description(prop, obs_module_text("KeyframeInterval.Description"));
 
 	return props;
 }
