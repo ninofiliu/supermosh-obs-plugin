@@ -9,6 +9,8 @@
 #define STRETCH_FACTOR 2
 
 struct datamosh_filter {
+	obs_source_t *context;
+
 	/* Format of the incoming frames that the pipeline below is set up for */
 	uint32_t width;
 	uint32_t height;
@@ -23,6 +25,9 @@ struct datamosh_filter {
 	AVFrame *decoded;
 	struct SwsContext *decoded_to_source;
 	int64_t next_pts;
+
+	/* Glide only: "packet" holds the packet being repeated */
+	bool gliding;
 };
 
 /* H.264 baseline is 8-bit without alpha, so other formats are not supported */
@@ -71,6 +76,7 @@ static void close_pipeline(struct datamosh_filter *filter)
 	avcodec_free_context(&filter->decoder);
 	filter->next_pts = 0;
 	filter->ready = false;
+	filter->gliding = false;
 }
 
 static bool open_encoder(struct datamosh_filter *filter, int width, int height)
@@ -182,19 +188,27 @@ static bool encode_frame(struct datamosh_filter *filter, const struct obs_source
 	return avcodec_send_frame(filter->encoder, filter->yuv) >= 0;
 }
 
-static void decode_packet(struct datamosh_filter *filter, const AVPacket *packet, struct obs_source_frame *output)
+/* Returns the type of the decoded picture. The picture is written back into the OBS frame that came in, because libobs
+ * owns and recycles it. */
+static enum AVPictureType decode_packet(struct datamosh_filter *filter, const AVPacket *packet,
+					struct obs_source_frame *output)
 {
-	if (avcodec_send_packet(filter->decoder, packet) < 0)
-		return;
+	enum AVPictureType type = AV_PICTURE_TYPE_NONE;
 
-	while (avcodec_receive_frame(filter->decoder, filter->decoded) >= 0)
+	if (avcodec_send_packet(filter->decoder, packet) < 0)
+		return type;
+
+	while (avcodec_receive_frame(filter->decoder, filter->decoded) >= 0) {
+		type = filter->decoded->pict_type;
 		sws_scale(filter->decoded_to_source, (const uint8_t *const *)filter->decoded->data,
 			  filter->decoded->linesize, 0, filter->decoded->height, output->data,
 			  (const int *)output->linesize);
+	}
+
+	return type;
 }
 
-/* The result is written back into the incoming frame, because libobs owns and recycles it */
-static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_source_frame *frame)
+static struct obs_source_frame *stretch_filter_video(void *data, struct obs_source_frame *frame)
 {
 	struct datamosh_filter *filter = data;
 
@@ -212,17 +226,57 @@ static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_sou
 	return frame;
 }
 
-static const char *datamosh_get_name(void *type_data)
+/* Glide effect: packets A B C D are played as A B B B, which repeats the motion of B forever. A is the first frame after
+ * the filter is enabled, and B the first one after it that encodes motion rather than a full picture. */
+static struct obs_source_frame *glide_filter_video(void *data, struct obs_source_frame *frame)
+{
+	struct datamosh_filter *filter = data;
+
+	if (!prepare_pipeline(filter, frame))
+		return frame;
+
+	if (!filter->gliding &&
+	    (!encode_frame(filter, frame) || avcodec_receive_packet(filter->encoder, filter->packet) < 0))
+		return frame;
+
+	if (decode_packet(filter, filter->packet, frame) == AV_PICTURE_TYPE_P)
+		filter->gliding = true;
+
+	return frame;
+}
+
+/* Frames are not filtered while disabled, but ticks still happen: use them to start afresh when enabled again */
+static void glide_video_tick(void *data, float seconds)
+{
+	UNUSED_PARAMETER(seconds);
+
+	struct datamosh_filter *filter = data;
+
+	if (filter->ready && !obs_source_enabled(filter->context)) {
+		close_pipeline(filter);
+		filter->width = 0;
+	}
+}
+
+static const char *stretch_get_name(void *type_data)
 {
 	UNUSED_PARAMETER(type_data);
-	return obs_module_text("Datamosh");
+	return obs_module_text("DatamoshStretch");
+}
+
+static const char *glide_get_name(void *type_data)
+{
+	UNUSED_PARAMETER(type_data);
+	return obs_module_text("DatamoshGlide");
 }
 
 static void *datamosh_create(obs_data_t *settings, obs_source_t *context)
 {
 	UNUSED_PARAMETER(settings);
-	UNUSED_PARAMETER(context);
-	return bzalloc(sizeof(struct datamosh_filter));
+
+	struct datamosh_filter *filter = bzalloc(sizeof(*filter));
+	filter->context = context;
+	return filter;
 }
 
 static void datamosh_destroy(void *data)
@@ -233,12 +287,24 @@ static void datamosh_destroy(void *data)
 	bfree(filter);
 }
 
-struct obs_source_info datamosh_filter_info = {
+/* The id predates the other effects, and is kept so that saved scenes still load */
+struct obs_source_info stretch_filter_info = {
 	.id = "supermosh_datamosh_filter",
 	.type = OBS_SOURCE_TYPE_FILTER,
 	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
-	.get_name = datamosh_get_name,
+	.get_name = stretch_get_name,
 	.create = datamosh_create,
 	.destroy = datamosh_destroy,
-	.filter_video = datamosh_filter_video,
+	.filter_video = stretch_filter_video,
+};
+
+struct obs_source_info glide_filter_info = {
+	.id = "supermosh_datamosh_glide_filter",
+	.type = OBS_SOURCE_TYPE_FILTER,
+	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
+	.get_name = glide_get_name,
+	.create = datamosh_create,
+	.destroy = datamosh_destroy,
+	.filter_video = glide_filter_video,
+	.video_tick = glide_video_tick,
 };
