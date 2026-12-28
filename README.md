@@ -1,3 +1,5 @@
+![cover](images/README/image.png)
+
 # Supermosh OBS plugin
 
 Bringing Datamosh support inside of OBS
