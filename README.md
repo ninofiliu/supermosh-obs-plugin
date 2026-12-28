@@ -4,13 +4,13 @@
 
 Bringing Datamosh support inside of OBS
 
-[Tutorial](https://youtu.be/-iZ2QWMYHWY)
+[Tutorial](https://youtu.be/-iZ2QWMYHWY) | [Announcement](https://www.instagram.com/p/DheGeI0BEAQ/)
 
-[Announcement](https://www.instagram.com/p/DheGeI0BEAQ/)
+Currently awaiting approval on the OBS forum to also be [available here](https://obsproject.com/forum/resources/supermosh.3013/)
 
 ## Usage
 
-1. Unzip `supermosh.zip` and place the `supermosh` folder inside of `C:\ProgramData\obs-studio\plugins`
+1. Unzip `supermosh.zip` from [the latest release](https://github.com/ninofiliu/supermosh-obs-plugin/releases) and place the `supermosh` folder inside of `C:\ProgramData\obs-studio\plugins`
 
 ![alt text](images/README/image-1.png)
 
