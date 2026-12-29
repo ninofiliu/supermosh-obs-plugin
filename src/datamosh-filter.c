@@ -1,5 +1,6 @@
 #include <obs-module.h>
 #include <plugin-support.h>
+#include <graphics/vec4.h>
 #include <util/dstr.h>
 
 #include <libavcodec/avcodec.h>
@@ -9,6 +10,9 @@
 #define CODEC_THREADS 4
 /* x264 uses the minimum allowed by H.264, unless it has many reference frames */
 #define FRAME_NUMBER_BITS 4
+/* OBS renders at its own frame rate, so a slower source shows the same picture several times. This many identical
+ * renders in a row are ignored; beyond that the picture is considered still and is processed anyway. */
+#define MAX_SKIPPED_DUPLICATES 4
 #define SETTING_REPETITIONS "repetitions"
 #define SETTING_BREAKING "breaking"
 #define SETTING_GLIDE "glide"
@@ -39,13 +43,23 @@ struct datamosh_filter {
 	bool keyframes;
 	int keyframe_interval;
 
-	/* Format of the incoming frames that the pipeline below is set up for */
+	/* GPU side: the source is rendered into render, read back through stage, and the result is uploaded to
+	 * texture */
+	gs_texrender_t *render;
+	gs_stagesurf_t *stage;
+	gs_texture_t *texture;
+
+	/* Size of the source that the pipeline below is set up for */
 	uint32_t width;
 	uint32_t height;
-	enum video_format format;
 	bool ready;
+	/* Whether this video frame has been handled: a filter can be rendered several times per frame */
+	bool processed;
+	bool has_output;
+	int skipped;
 
 	struct SwsContext *source_to_yuv;
+	AVFrame *input;
 	AVFrame *yuv;
 	AVCodecContext *encoder;
 	AVPacket *packet;
@@ -53,56 +67,35 @@ struct datamosh_filter {
 	AVCodecContext *decoder;
 	AVFrame *decoded;
 	struct SwsContext *decoded_to_source;
+	AVFrame *output;
 	int64_t next_pts;
 	int frame_number;
 };
 
-/* H.264 baseline is 8-bit without alpha, so other formats are not supported */
-static enum AVPixelFormat to_av_pixel_format(enum video_format format)
-{
-	switch (format) {
-	case VIDEO_FORMAT_I420:
-		return AV_PIX_FMT_YUV420P;
-	case VIDEO_FORMAT_NV12:
-		return AV_PIX_FMT_NV12;
-	case VIDEO_FORMAT_YVYU:
-		return AV_PIX_FMT_YVYU422;
-	case VIDEO_FORMAT_YUY2:
-		return AV_PIX_FMT_YUYV422;
-	case VIDEO_FORMAT_UYVY:
-		return AV_PIX_FMT_UYVY422;
-	case VIDEO_FORMAT_RGBA:
-		return AV_PIX_FMT_RGBA;
-	case VIDEO_FORMAT_BGRA:
-		return AV_PIX_FMT_BGRA;
-	case VIDEO_FORMAT_BGRX:
-		return AV_PIX_FMT_BGR0;
-	case VIDEO_FORMAT_Y800:
-		return AV_PIX_FMT_GRAY8;
-	case VIDEO_FORMAT_I444:
-		return AV_PIX_FMT_YUV444P;
-	case VIDEO_FORMAT_BGR3:
-		return AV_PIX_FMT_BGR24;
-	case VIDEO_FORMAT_I422:
-		return AV_PIX_FMT_YUV422P;
-	default:
-		return AV_PIX_FMT_NONE;
-	}
-}
-
 static void close_pipeline(struct datamosh_filter *filter)
 {
+	obs_enter_graphics();
+	gs_stagesurface_destroy(filter->stage);
+	gs_texture_destroy(filter->texture);
+	obs_leave_graphics();
+	filter->stage = NULL;
+	filter->texture = NULL;
+
 	sws_freeContext(filter->source_to_yuv);
 	sws_freeContext(filter->decoded_to_source);
 	filter->source_to_yuv = NULL;
 	filter->decoded_to_source = NULL;
+	av_frame_free(&filter->input);
 	av_frame_free(&filter->yuv);
 	av_frame_free(&filter->decoded);
+	av_frame_free(&filter->output);
 	av_packet_free(&filter->packet);
 	av_packet_free(&filter->glide_packet);
 	avcodec_free_context(&filter->encoder);
 	avcodec_free_context(&filter->decoder);
 	filter->next_pts = 0;
+	filter->skipped = 0;
+	filter->has_output = false;
 	filter->ready = false;
 }
 
@@ -149,72 +142,144 @@ static bool open_decoder(struct datamosh_filter *filter)
 	return avcodec_open2(decoder, codec, NULL) >= 0;
 }
 
-static bool open_pipeline(struct datamosh_filter *filter, const struct obs_source_frame *frame)
+static AVFrame *alloc_picture(enum AVPixelFormat format, int width, int height)
 {
-	const enum AVPixelFormat format = to_av_pixel_format(frame->format);
-	if (format == AV_PIX_FMT_NONE) {
-		obs_log(LOG_WARNING, "datamosh: unsupported video format %s", get_video_format_name(frame->format));
-		return false;
-	}
+	AVFrame *frame = av_frame_alloc();
+	if (!frame)
+		return NULL;
 
+	frame->format = format;
+	frame->width = width;
+	frame->height = height;
+	if (av_frame_get_buffer(frame, 0) < 0)
+		av_frame_free(&frame);
+	return frame;
+}
+
+static bool open_pipeline(struct datamosh_filter *filter)
+{
 	/* 4:2:0 chroma needs even dimensions */
-	const int source_width = (int)frame->width;
-	const int source_height = (int)frame->height;
+	const int source_width = (int)filter->width;
+	const int source_height = (int)filter->height;
 	const int width = source_width & ~1;
 	const int height = source_height & ~1;
+
+	if (!width || !height)
+		return false;
 
 	if (!open_encoder(filter, width, height) || !open_decoder(filter)) {
 		obs_log(LOG_ERROR, "datamosh: could not open the H.264 encoder or decoder");
 		return false;
 	}
 
-	filter->source_to_yuv = sws_getContext(source_width, source_height, format, width, height, AV_PIX_FMT_YUV420P,
-					       SWS_BILINEAR, NULL, NULL, NULL);
+	filter->source_to_yuv = sws_getContext(source_width, source_height, AV_PIX_FMT_BGRA, width, height,
+					       AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
 	filter->decoded_to_source = sws_getContext(width, height, AV_PIX_FMT_YUV420P, source_width, source_height,
-						   format, SWS_BILINEAR, NULL, NULL, NULL);
+						   AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
 	filter->packet = av_packet_alloc();
 	filter->glide_packet = av_packet_alloc();
 	filter->decoded = av_frame_alloc();
-	filter->yuv = av_frame_alloc();
+	filter->input = alloc_picture(AV_PIX_FMT_BGRA, source_width, source_height);
+	filter->yuv = alloc_picture(AV_PIX_FMT_YUV420P, width, height);
+	filter->output = alloc_picture(AV_PIX_FMT_BGRA, source_width, source_height);
+	filter->stage = gs_stagesurface_create(filter->width, filter->height, GS_BGRA);
+	filter->texture = gs_texture_create(filter->width, filter->height, GS_BGRA, 1, NULL, GS_DYNAMIC);
 	if (!filter->source_to_yuv || !filter->decoded_to_source || !filter->packet || !filter->glide_packet ||
-	    !filter->decoded || !filter->yuv)
+	    !filter->decoded || !filter->input || !filter->yuv || !filter->output || !filter->stage ||
+	    !filter->texture)
 		return false;
 
-	filter->yuv->format = AV_PIX_FMT_YUV420P;
-	filter->yuv->width = width;
-	filter->yuv->height = height;
-	if (av_frame_get_buffer(filter->yuv, 0) < 0)
-		return false;
-
-	obs_log(LOG_INFO, "datamosh: processing %dx%d %s as baseline H.264", source_width, source_height,
-		get_video_format_name(frame->format));
+	obs_log(LOG_INFO, "datamosh: processing %dx%d as baseline H.264", source_width, source_height);
 	return true;
 }
 
-static bool prepare_pipeline(struct datamosh_filter *filter, const struct obs_source_frame *frame)
+static bool prepare_pipeline(struct datamosh_filter *filter, uint32_t width, uint32_t height)
 {
-	if (filter->width == frame->width && filter->height == frame->height && filter->format == frame->format)
+	if (filter->width == width && filter->height == height)
 		return filter->ready;
 
 	close_pipeline(filter);
-	filter->width = frame->width;
-	filter->height = frame->height;
-	filter->format = frame->format;
+	filter->width = width;
+	filter->height = height;
 
-	const bool ready = open_pipeline(filter, frame);
+	const bool ready = open_pipeline(filter);
 	if (!ready)
 		close_pipeline(filter);
 	filter->ready = ready;
 	return ready;
 }
 
-static bool encode_frame(struct datamosh_filter *filter, const struct obs_source_frame *frame)
+/* Draws everything below this filter into a texture */
+static bool render_input(struct datamosh_filter *filter, obs_source_t *target, obs_source_t *parent)
+{
+	gs_texrender_reset(filter->render);
+
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+	const bool began = gs_texrender_begin(filter->render, filter->width, filter->height);
+	if (began) {
+		struct vec4 clear_color;
+		vec4_zero(&clear_color);
+		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+		gs_ortho(0.0f, (float)filter->width, 0.0f, (float)filter->height, -100.0f, 100.0f);
+
+		const uint32_t flags = obs_source_get_output_flags(parent);
+		const bool custom_draw = (flags & OBS_SOURCE_CUSTOM_DRAW) != 0;
+		const bool async = (flags & OBS_SOURCE_ASYNC) != 0;
+
+		if (target == parent && !custom_draw && !async)
+			obs_source_default_render(target);
+		else
+			obs_source_video_render(target);
+
+		gs_texrender_end(filter->render);
+	}
+
+	gs_blend_state_pop();
+	return began;
+}
+
+/* Copies the rendered texture to memory. Returns false if there is nothing new to process. */
+static bool read_input(struct datamosh_filter *filter)
+{
+	gs_stage_texture(filter->stage, gs_texrender_get_texture(filter->render));
+
+	uint8_t *data;
+	uint32_t linesize;
+	if (!gs_stagesurface_map(filter->stage, &data, &linesize))
+		return false;
+
+	const size_t row = (size_t)filter->width * 4;
+	bool changed = filter->next_pts == 0;
+
+	for (uint32_t y = 0; y < filter->height; y++) {
+		uint8_t *destination = filter->input->data[0] + (size_t)y * filter->input->linesize[0];
+		const uint8_t *source = data + (size_t)y * linesize;
+
+		if (changed || memcmp(destination, source, row) != 0) {
+			memcpy(destination, source, row);
+			changed = true;
+		}
+	}
+
+	gs_stagesurface_unmap(filter->stage);
+
+	if (!changed && filter->skipped < MAX_SKIPPED_DUPLICATES) {
+		filter->skipped++;
+		return false;
+	}
+	filter->skipped = 0;
+	return true;
+}
+
+static bool encode_frame(struct datamosh_filter *filter)
 {
 	if (av_frame_make_writable(filter->yuv) < 0)
 		return false;
 
-	sws_scale(filter->source_to_yuv, (const uint8_t *const *)frame->data, (const int *)frame->linesize, 0,
-		  (int)frame->height, filter->yuv->data, filter->yuv->linesize);
+	sws_scale(filter->source_to_yuv, (const uint8_t *const *)filter->input->data, filter->input->linesize, 0,
+		  (int)filter->height, filter->yuv->data, filter->yuv->linesize);
 
 	const bool wants_keyframe = filter->keyframes && filter->next_pts % filter->keyframe_interval == 0;
 	filter->yuv->pict_type = wants_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -256,9 +321,8 @@ static void set_frame_number(AVPacket *packet, int frame_number)
 	}
 }
 
-/* Returns whether there was a picture to show. It is written back into the OBS frame that came in, because libobs owns
- * and recycles it. */
-static bool decode_packet(struct datamosh_filter *filter, AVPacket *packet, struct obs_source_frame *output)
+/* Returns whether there was a picture to show. It is written into filter->output. */
+static bool decode_packet(struct datamosh_filter *filter, AVPacket *packet)
 {
 	bool has_picture = false;
 
@@ -279,11 +343,23 @@ static bool decode_packet(struct datamosh_filter *filter, AVPacket *packet, stru
 	while (avcodec_receive_frame(filter->decoder, filter->decoded) >= 0) {
 		has_picture = true;
 		sws_scale(filter->decoded_to_source, (const uint8_t *const *)filter->decoded->data,
-			  filter->decoded->linesize, 0, filter->decoded->height, output->data,
-			  (const int *)output->linesize);
+			  filter->decoded->linesize, 0, filter->decoded->height, filter->output->data,
+			  filter->output->linesize);
 	}
 
 	return has_picture;
+}
+
+/* H.264 has no alpha channel: keep the transparency of the current input */
+static void copy_alpha(struct datamosh_filter *filter)
+{
+	for (uint32_t y = 0; y < filter->height; y++) {
+		const uint8_t *source = filter->input->data[0] + (size_t)y * filter->input->linesize[0];
+		uint8_t *destination = filter->output->data[0] + (size_t)y * filter->output->linesize[0];
+
+		for (uint32_t x = 0; x < filter->width; x++)
+			destination[x * 4 + 3] = source[x * 4 + 3];
+	}
 }
 
 /* Every frame is encoded, whatever the settings, and the glitches come from choosing which packets the decoder gets:
@@ -293,13 +369,10 @@ static bool decode_packet(struct datamosh_filter *filter, AVPacket *packet, stru
  * - breaking: nothing is played, and the last picture stays. The first packet played afterwards describes motion from a
  *   picture that the decoder never got, and applies it to the old one. This takes precedence over the others.
  * - keyframes: a full picture is played regularly, even while gliding, which cleans up all glitches. */
-static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_source_frame *frame)
+static void process_frame(struct datamosh_filter *filter)
 {
-	struct datamosh_filter *filter = data;
-
-	if (!prepare_pipeline(filter, frame) || !encode_frame(filter, frame) ||
-	    avcodec_receive_packet(filter->encoder, filter->packet) < 0)
-		return frame;
+	if (!encode_frame(filter) || avcodec_receive_packet(filter->encoder, filter->packet) < 0)
+		return;
 
 	/* The decoder cannot start without the first packet, which is always a keyframe */
 	const bool is_first = filter->next_pts == 1;
@@ -315,24 +388,80 @@ static struct obs_source_frame *datamosh_filter_video(void *data, struct obs_sou
 
 	if (!filter->breaking || is_first) {
 		for (int i = 0; i < filter->repetitions; i++)
-			has_picture = decode_packet(filter, packet, frame);
+			has_picture = decode_packet(filter, packet);
 	}
 
-	if (has_picture)
-		return frame;
-
-	/* Returning no frame keeps the last picture on screen */
-	obs_source_release_frame(obs_filter_get_parent(filter->context), frame);
-	return NULL;
+	/* Without a new picture, the texture keeps the last one */
+	if (has_picture) {
+		copy_alpha(filter);
+		gs_texture_set_image(filter->texture, filter->output->data[0], (uint32_t)filter->output->linesize[0],
+				     false);
+		filter->has_output = true;
+	}
 }
 
-/* Frames are not filtered while disabled, but ticks still happen: use them to start afresh when enabled again */
+static bool is_hdr(enum gs_color_space space)
+{
+	return space == GS_CS_709_EXTENDED || space == GS_CS_709_SCRGB;
+}
+
+static enum gs_color_space datamosh_get_color_space(void *data, size_t count,
+						    const enum gs_color_space *preferred_spaces)
+{
+	struct datamosh_filter *filter = data;
+	obs_source_t *target = obs_filter_get_target(filter->context);
+	const enum gs_color_space space = obs_source_get_color_space(target, count, preferred_spaces);
+
+	return is_hdr(space) ? space : GS_CS_SRGB;
+}
+
+static void datamosh_video_render(void *data, gs_effect_t *unused)
+{
+	UNUSED_PARAMETER(unused);
+
+	struct datamosh_filter *filter = data;
+	obs_source_t *target = obs_filter_get_target(filter->context);
+	obs_source_t *parent = obs_filter_get_parent(filter->context);
+
+	const enum gs_color_space preferred[] = {GS_CS_SRGB, GS_CS_SRGB_16F, GS_CS_709_EXTENDED};
+
+	/* The codec is 8-bit SDR, so HDR sources pass through untouched */
+	if (!target || !parent ||
+	    is_hdr(obs_source_get_color_space(target, OBS_COUNTOF(preferred), preferred))) {
+		obs_source_skip_video_filter(filter->context);
+		return;
+	}
+
+	if (!filter->processed) {
+		filter->processed = true;
+
+		const uint32_t width = obs_source_get_base_width(target);
+		const uint32_t height = obs_source_get_base_height(target);
+
+		if (width && height && prepare_pipeline(filter, width, height) &&
+		    render_input(filter, target, parent) && read_input(filter))
+			process_frame(filter);
+	}
+
+	if (!filter->has_output) {
+		obs_source_skip_video_filter(filter->context);
+		return;
+	}
+
+	gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), filter->texture);
+	while (gs_effect_loop(effect, "Draw"))
+		gs_draw_sprite(filter->texture, 0, 0, 0);
+}
+
 static void datamosh_video_tick(void *data, float seconds)
 {
 	UNUSED_PARAMETER(seconds);
 
 	struct datamosh_filter *filter = data;
+	filter->processed = false;
 
+	/* A disabled filter is not rendered: start afresh when enabled again */
 	if (filter->ready && !obs_source_enabled(filter->context)) {
 		close_pipeline(filter);
 		filter->width = 0;
@@ -425,6 +554,9 @@ static void *datamosh_create(obs_data_t *settings, obs_source_t *context)
 	struct datamosh_filter *filter = bzalloc(sizeof(*filter));
 
 	filter->context = context;
+	obs_enter_graphics();
+	filter->render = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
+	obs_leave_graphics();
 	datamosh_update(filter, settings);
 	return filter;
 }
@@ -434,6 +566,9 @@ static void datamosh_destroy(void *data)
 	struct datamosh_filter *filter = data;
 
 	close_pipeline(filter);
+	obs_enter_graphics();
+	gs_texrender_destroy(filter->render);
+	obs_leave_graphics();
 	bfree(filter);
 }
 
@@ -472,14 +607,15 @@ static obs_properties_t *datamosh_get_properties(void *data)
 struct obs_source_info datamosh_filter_info = {
 	.id = "supermosh_datamosh_filter",
 	.type = OBS_SOURCE_TYPE_FILTER,
-	.output_flags = OBS_SOURCE_ASYNC_VIDEO,
+	.output_flags = OBS_SOURCE_VIDEO,
 	.get_name = datamosh_get_name,
 	.create = datamosh_create,
 	.destroy = datamosh_destroy,
 	.update = datamosh_update,
 	.get_defaults = datamosh_get_defaults,
 	.get_properties = datamosh_get_properties,
-	.filter_video = datamosh_filter_video,
+	.video_render = datamosh_video_render,
+	.video_get_color_space = datamosh_get_color_space,
 	.filter_add = datamosh_filter_add,
 	.filter_remove = datamosh_filter_remove,
 	.video_tick = datamosh_video_tick,
